@@ -1,0 +1,44 @@
+# Build directories
+/build
+/dist
+/bin
+/out
+/external
+
+# vcpkg installed packages (local, machine-specific)
+/vcpkg_installed
+/vcpkg-configuration.lock.json
+
+# CMake cache and generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.cmake
+
+# Build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# Visual Studio / MSBuild
+.vs/
+*.vcxproj.user
+*.vcxproj.filters
+*.sln.user
+Debug/
+Release/
+x64/
+x86/
+.vscode/
+*.code-workspace
+
+# IDE
+.idea/
+*.swp
+*.user
