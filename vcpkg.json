@@ -1,4 +1,8 @@
 {
   "dependencies": [
+    "glfw3",
+    "glm",
+    "imgui",
+    "opengl"
   ]
 }

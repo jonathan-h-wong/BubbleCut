@@ -1,9 +1,47 @@
-# Main application
-add_executable(bubble_cut_app main.cpp)
-target_link_libraries(bubble_cut_app PRIVATE bubble_cut)
-target_include_directories(bubble_cut_app PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
+# ---------------------------------------------------------------------------
+# Experiment app: interactive circle-of-circles scene with mouse cursor circle.
+# Uses GLFW + ImGui (OpenGL3 backend) — same library stack as dynamic_foam.
+# ---------------------------------------------------------------------------
+find_package(glfw3  CONFIG REQUIRED)
+find_package(imgui  CONFIG REQUIRED)
+find_package(OpenGL        REQUIRED)
+find_package(glm    CONFIG REQUIRED)
+
+# Fetch the full imgui source so we can compile the GLFW + OpenGL3 backends.
+# We pin to the same tag used by dynamic_foam for consistency.
+include(FetchContent)
+FetchContent_Declare(
+    imgui_backends_exp
+    URL "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.9.tar.gz"
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
 )
+FetchContent_MakeAvailable(imgui_backends_exp)
+
+add_executable(experiment_app
+    experiment_app.cpp
+    ${imgui_backends_exp_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${imgui_backends_exp_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+)
+
+target_include_directories(experiment_app PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${imgui_backends_exp_SOURCE_DIR}
+    ${imgui_backends_exp_SOURCE_DIR}/backends
+)
+
+target_link_libraries(experiment_app PRIVATE
+    glfw
+    imgui::imgui
+    OpenGL::GL
+    glm::glm
+)
+
+# The imgui backend sources include experimental glm and use standard C++17
+target_compile_features(experiment_app PRIVATE cxx_std_17)
+
+if(MSVC)
+    target_compile_options(experiment_app PRIVATE /W3 /MP /diagnostics:caret)
+endif()
 
 # ---------------------------------------------------------------------------
 # NGP training profiler (requires CUDA + tiny-cuda-nn via FetchContent)
