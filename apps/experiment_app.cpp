@@ -41,6 +41,7 @@
 #include <limits>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // =============================================================================
@@ -82,6 +83,8 @@ static constexpr ImU32 COL_CURSOR_TANGENT = IM_COL32( 60, 200, 110, 255);
 static constexpr ImU32 COL_ADJACENCY_EDGE  = IM_COL32(255, 255, 255,  55);  // faint white overlap edges
 static constexpr ImU32 COL_COLLIDED_FILL   = IM_COL32(220,  60, 220, 210);  // magenta — cursor collision hit
 static constexpr ImU32 COL_COLLIDED_OUTLINE= IM_COL32(255, 150, 255, 255);
+static constexpr ImU32 COL_TANGENT_FILL    = IM_COL32(230, 130,  20, 210);  // orange — tangent-cull candidate
+static constexpr ImU32 COL_TANGENT_OUTLINE = IM_COL32(255, 200,  80, 255);
 
 // =============================================================================
 // Data
@@ -377,12 +380,14 @@ int main() {
     std::unordered_map<int, Circle2D> sceneCircles;
     SpatialHash spatialHash{ 2.f * SCENE_CIRCLE_R };
     AdjacencyLists adjacency;
+    std::unordered_set<int> originalIds;   // IDs belonging to the initial ring
 
     auto resetScene = [&]() {
         // Wipe existing state
         sceneCircles.clear();
         spatialHash.clear();
         adjacency.clear();
+        originalIds.clear();
         idPool = IdPool{};
 
         sceneCircles.reserve(N_SCENE_CIRCLES);
@@ -397,6 +402,7 @@ int main() {
                                   SCENE_CIRCLE_R,
                                   nx, ny };
             spatialHash.insert(id, sceneCircles[id].x, sceneCircles[id].y);
+            originalIds.insert(id);
         }
         adjacency = buildAdjacency(sceneCircles, spatialHash);
     };
@@ -407,9 +413,8 @@ int main() {
     // The cursor circle is NOT part of the scene map and has id = -1.
     Circle2D cursorCircle{ -1, CX, CY, SCENE_CIRCLE_R, 1.f, 0.f };
 
-    bool  prevLeftDown       = false;  // edge-detect for click
-    bool  cutOnClick          = true;   // true = click-activated, false = purely geometric
-    float normalCorrThreshold = 0.f;    // secondary deletion: dot(n_scene, n_collided) > threshold
+    bool  prevLeftDown = false;  // edge-detect for click
+    bool  cutOnClick   = true;   // true = click-activated, false = purely geometric
 
     // -------------------------------------------------------------------------
     // Main loop
@@ -462,28 +467,38 @@ int main() {
                 collidedCircles.push_back(c);
         }
 
-        // Secondary augmentation: blade-overlapping scene circles whose normal
-        // falls in the positive hemisphere of any primary collided normal.
-        if (!collidedCircles.empty()) {
-            std::unordered_map<int,bool> inSet;
-            for (const Circle2D& c : collidedCircles) inSet[c.id] = true;
-            for (int cid : spatialHash.queryNeighbourhood(cursorCircle.x, cursorCircle.y)) {
-                if (inSet.count(cid)) continue;
-                const Circle2D& sc = sceneCircles.at(cid);
-                const float dx = sc.x - cursorCircle.x, dy = sc.y - cursorCircle.y;
-                if (dx*dx + dy*dy >= (sc.r + cursorCircle.r) * (sc.r + cursorCircle.r)) continue;
-                for (const Circle2D& pc : collidedCircles) {
-                    if (sc.nx * pc.nx + sc.ny * pc.ny > normalCorrThreshold) {
-                        collidedCircles.push_back(sc);
-                        inSet[cid] = true;
-                        break;
-                    }
-                }
-            }
-        }
-
         // Only cut on a fresh click (click mode) or immediately on geometric hit (geometric mode)
         const bool doCut = !collidedCircles.empty() && (cutOnClick ? leftClick : true);
+
+        // Per-frame secondary preview: non-original circles whose centre lies
+        // inside the blade circle (centre filter).
+        std::unordered_set<int> tangentCullSet;  // reused as secondarySet for highlighting
+        {
+            std::unordered_set<int> collidedIds;
+            for (const Circle2D& c : collidedCircles) collidedIds.insert(c.id);
+            const float bladeX = cursorCircle.x, bladeY = cursorCircle.y, bladeR = cursorCircle.r;
+            for (int cid : spatialHash.queryNeighbourhood(bladeX, bladeY)) {
+                if (originalIds.count(cid) || collidedIds.count(cid)) continue;
+                const Circle2D& sc = sceneCircles.at(cid);
+                const float dx = sc.x - bladeX, dy = sc.y - bladeY;
+                if (dx*dx + dy*dy < bladeR*bladeR)
+                    tangentCullSet.insert(cid);
+            }
+            // Tangent-segment variant (commented out):
+            // for (int cid : spatialHash.queryNeighbourhood(bladeX, bladeY)) {
+            //     if (originalIds.count(cid) || collidedIds.count(cid)) continue;
+            //     const Circle2D& sc = sceneCircles.at(cid);
+            //     const float tx = -sc.ny, ty = sc.nx;
+            //     const float ax = sc.x - tx*sc.r, ay = sc.y - ty*sc.r;
+            //     const float bx = sc.x + tx*sc.r, by = sc.y + ty*sc.r;
+            //     const float abx = bx-ax, aby = by-ay, ab2 = abx*abx+aby*aby;
+            //     const float t = (ab2 > 0.f)
+            //         ? std::clamp((bladeX-ax)*abx/ab2 + (bladeY-ay)*aby/ab2, 0.f, 1.f) : 0.f;
+            //     const float ex = ax+t*abx-bladeX, ey = ay+t*aby-bladeY;
+            //     if (ex*ex + ey*ey < bladeR*bladeR)
+            //         tangentCullSet.insert(cid);
+            // }
+        }
 
         // ---------------------------------------------------------------
         // Cutting: delete collided circles, then probe a 16-point stencil
@@ -493,31 +508,26 @@ int main() {
         // blade centre and radius equal to the blade radius.
         // ---------------------------------------------------------------
         if (doCut) {
-            // 1. Delete all collided circles (primary + secondary already in the list)
+            const float bladeX = cursorCircle.x;
+            const float bladeY = cursorCircle.y;
+            const float bladeR = cursorCircle.r;
+
+            // 1. Delete primary collisions
             for (const Circle2D& c : collidedCircles)
                 removeCircle(c.id, sceneCircles, spatialHash, adjacency, idPool);
 
-            // 2. Evaluate 16-point stencil on blade boundary
-            constexpr int   N_STENCIL = 16;
-            const float     bladeX    = cursorCircle.x;
-            const float     bladeY    = cursorCircle.y;
-            const float     bladeR    = cursorCircle.r;
-
+            // 2. Insert stencil geometry — normals from PRIMARY collisions only
+            constexpr int N_STENCIL = 16;  // Let's see if this helps preserve structure
             for (int k = 0; k < N_STENCIL; ++k) {
                 const float angle = (glm::two_pi<float>() / N_STENCIL) * static_cast<float>(k);
                 const float px = bladeX + bladeR * std::cos(angle);
                 const float py = bladeY + bladeR * std::sin(angle);
 
-                // Keep stencil point only if it is on the negative side of
-                // ALL collided circles' normal planes:
-                //   dot(p - circle_pos, circle_normal) <= 0  for every collided circle
                 bool keepPoint = true;
                 for (const Circle2D& c : collidedCircles) {
                     const float ddx = px - c.x, ddy = py - c.y;
                     if (ddx * c.nx + ddy * c.ny > 0.f) { keepPoint = false; break; }
                 }
-
-                // Insert only where stencil point is on the negative side
                 if (keepPoint) {
                     const float dnx = bladeX - px;
                     const float dny = bladeY - py;
@@ -528,6 +538,42 @@ int main() {
                                  sceneCircles, spatialHash, adjacency, idPool);
                 }
             }
+
+            // 3. Secondary deletion: centre filter — non-original circles whose
+            //    centre lies inside the blade circle.
+            {
+                std::vector<int> toDelete;
+                for (int cid : spatialHash.queryNeighbourhood(bladeX, bladeY)) {
+                    if (originalIds.count(cid)) continue;
+                    const Circle2D& sc = sceneCircles.at(cid);
+                    const float dx = sc.x - bladeX, dy = sc.y - bladeY;
+                    if (dx*dx + dy*dy < bladeR * bladeR)
+                        toDelete.push_back(cid);
+                }
+                for (int cid : toDelete)
+                    if (sceneCircles.count(cid))
+                        removeCircle(cid, sceneCircles, spatialHash, adjacency, idPool);
+            }
+            // Tangent-segment variant (commented out):
+            // {
+            //     std::vector<int> toDelete;
+            //     for (int cid : spatialHash.queryNeighbourhood(bladeX, bladeY)) {
+            //         if (originalIds.count(cid)) continue;
+            //         const Circle2D& sc = sceneCircles.at(cid);
+            //         const float tx = -sc.ny, ty = sc.nx;
+            //         const float ax = sc.x - tx*sc.r, ay = sc.y - ty*sc.r;
+            //         const float bx = sc.x + tx*sc.r, by = sc.y + ty*sc.r;
+            //         const float abx = bx-ax, aby = by-ay, ab2 = abx*abx+aby*aby;
+            //         const float t = (ab2 > 0.f)
+            //             ? std::clamp((bladeX-ax)*abx/ab2+(bladeY-ay)*aby/ab2,0.f,1.f) : 0.f;
+            //         const float ex = ax+t*abx-bladeX, ey = ay+t*aby-bladeY;
+            //         if (ex*ex + ey*ey < bladeR*bladeR)
+            //             toDelete.push_back(cid);
+            //     }
+            //     for (int cid : toDelete)
+            //         if (sceneCircles.count(cid))
+            //             removeCircle(cid, sceneCircles, spatialHash, adjacency, idPool);
+            // }
         }
 
         // -- Drawing — use the BACKGROUND draw list so ImGui windows (HUD)
@@ -566,10 +612,13 @@ int main() {
 
         // Scene circles: fill/outline first, then overlaid vectors
         for (const auto& [id, c] : sceneCircles) {
-            const bool hit = collidedSet.count(id) > 0;
+            const bool hit     = collidedSet.count(id) > 0;
+            const bool tangent = !hit && tangentCullSet.count(id) > 0;
             drawCircle(dl, c.x, c.y, c.r,
-                       hit ? COL_COLLIDED_FILL    : COL_RING_FILL,
-                       hit ? COL_COLLIDED_OUTLINE : COL_RING_OUTLINE,
+                       hit     ? COL_COLLIDED_FILL    :
+                       tangent ? COL_TANGENT_FILL     : COL_RING_FILL,
+                       hit     ? COL_COLLIDED_OUTLINE :
+                       tangent ? COL_TANGENT_OUTLINE  : COL_RING_OUTLINE,
                        COL_RING_CENTER,
                        1.5f, 3.f);
         }
@@ -601,7 +650,6 @@ int main() {
                     countComponents(adjacency));
         const bool geomHit = !collidedCircles.empty();
         ImGui::Text("Geometric hit : %s", geomHit ? "YES" : "no");
-        ImGui::SliderFloat("Normal corr. threshold", &normalCorrThreshold, -1.f, 1.f, "%.2f");
         ImGui::Separator();
         if (ImGui::Button("Reset scene")) resetScene();
         ImGui::SameLine();
@@ -621,6 +669,7 @@ int main() {
         ImGui::TextColored(ImVec4(0.3f, 0.85f, 0.55f, 1.f), "-- Tangent (green)");
         ImGui::TextColored(ImVec4(1.f, 1.f, 1.f, 0.4f),     "-- Adjacency edge (white)");
         ImGui::TextColored(ImVec4(0.86f, 0.24f, 0.86f, 1.f),"-- Cursor collision (magenta)");
+        ImGui::TextColored(ImVec4(0.90f, 0.51f, 0.08f, 1.f),"-- Tangent cull (orange)");
         ImGui::Separator();
         ImGui::TextDisabled("ESC - quit");
 
