@@ -407,7 +407,9 @@ int main() {
     // The cursor circle is NOT part of the scene map and has id = -1.
     Circle2D cursorCircle{ -1, CX, CY, SCENE_CIRCLE_R, 1.f, 0.f };
 
-    bool prevLeftDown = false;  // edge-detect for click
+    bool  prevLeftDown       = false;  // edge-detect for click
+    bool  cutOnClick          = true;   // true = click-activated, false = purely geometric
+    float normalCorrThreshold = 0.f;    // secondary deletion: dot(n_scene, n_collided) > threshold
 
     // -------------------------------------------------------------------------
     // Main loop
@@ -460,23 +462,43 @@ int main() {
                 collidedCircles.push_back(c);
         }
 
-        // Only cut on a fresh click
-        const bool doCut = leftClick && !collidedCircles.empty();
+        // Secondary augmentation: blade-overlapping scene circles whose normal
+        // falls in the positive hemisphere of any primary collided normal.
+        if (!collidedCircles.empty()) {
+            std::unordered_map<int,bool> inSet;
+            for (const Circle2D& c : collidedCircles) inSet[c.id] = true;
+            for (int cid : spatialHash.queryNeighbourhood(cursorCircle.x, cursorCircle.y)) {
+                if (inSet.count(cid)) continue;
+                const Circle2D& sc = sceneCircles.at(cid);
+                const float dx = sc.x - cursorCircle.x, dy = sc.y - cursorCircle.y;
+                if (dx*dx + dy*dy >= (sc.r + cursorCircle.r) * (sc.r + cursorCircle.r)) continue;
+                for (const Circle2D& pc : collidedCircles) {
+                    if (sc.nx * pc.nx + sc.ny * pc.ny > normalCorrThreshold) {
+                        collidedCircles.push_back(sc);
+                        inSet[cid] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Only cut on a fresh click (click mode) or immediately on geometric hit (geometric mode)
+        const bool doCut = !collidedCircles.empty() && (cutOnClick ? leftClick : true);
 
         // ---------------------------------------------------------------
-        // Cutting: delete collided circles, then probe an 8-point stencil
+        // Cutting: delete collided circles, then probe a 16-point stencil
         // on the blade boundary.  A stencil point is kept when it is inside
         // at least one collided circle (min SDF <= 0).  A new scene circle
         // is inserted at each kept point with normal pointing toward the
         // blade centre and radius equal to the blade radius.
         // ---------------------------------------------------------------
         if (doCut) {
-            // 1. Delete collided circles
+            // 1. Delete all collided circles (primary + secondary already in the list)
             for (const Circle2D& c : collidedCircles)
                 removeCircle(c.id, sceneCircles, spatialHash, adjacency, idPool);
 
-            // 2. Evaluate 8-point stencil on blade boundary
-            constexpr int   N_STENCIL = 8;
+            // 2. Evaluate 16-point stencil on blade boundary
+            constexpr int   N_STENCIL = 16;
             const float     bladeX    = cursorCircle.x;
             const float     bladeY    = cursorCircle.y;
             const float     bladeR    = cursorCircle.r;
@@ -486,13 +508,13 @@ int main() {
                 const float px = bladeX + bladeR * std::cos(angle);
                 const float py = bladeY + bladeR * std::sin(angle);
 
-                // Keep stencil point if it is on the negative side of at least
-                // one collided circle's normal plane:
-                //   dot(p - circle_pos, circle_normal) <= 0
-                bool keepPoint = false;
+                // Keep stencil point only if it is on the negative side of
+                // ALL collided circles' normal planes:
+                //   dot(p - circle_pos, circle_normal) <= 0  for every collided circle
+                bool keepPoint = true;
                 for (const Circle2D& c : collidedCircles) {
                     const float ddx = px - c.x, ddy = py - c.y;
-                    if (ddx * c.nx + ddy * c.ny <= 0.f) { keepPoint = true; break; }
+                    if (ddx * c.nx + ddy * c.ny > 0.f) { keepPoint = false; break; }
                 }
 
                 // Insert only where stencil point is on the negative side
@@ -538,10 +560,17 @@ int main() {
             }
         }
 
+        // Build collided-ID set for draw-time highlight
+        std::unordered_map<int,bool> collidedSet;
+        for (const Circle2D& c : collidedCircles) collidedSet[c.id] = true;
+
         // Scene circles: fill/outline first, then overlaid vectors
         for (const auto& [id, c] : sceneCircles) {
+            const bool hit = collidedSet.count(id) > 0;
             drawCircle(dl, c.x, c.y, c.r,
-                       COL_RING_FILL, COL_RING_OUTLINE, COL_RING_CENTER,
+                       hit ? COL_COLLIDED_FILL    : COL_RING_FILL,
+                       hit ? COL_COLLIDED_OUTLINE : COL_RING_OUTLINE,
+                       COL_RING_CENTER,
                        1.5f, 3.f);
         }
         for (const auto& [id, c] : sceneCircles) {
@@ -572,8 +601,18 @@ int main() {
                     countComponents(adjacency));
         const bool geomHit = !collidedCircles.empty();
         ImGui::Text("Geometric hit : %s", geomHit ? "YES" : "no");
+        ImGui::SliderFloat("Normal corr. threshold", &normalCorrThreshold, -1.f, 1.f, "%.2f");
         ImGui::Separator();
         if (ImGui::Button("Reset scene")) resetScene();
+        ImGui::SameLine();
+        if (cutOnClick) {
+            if (ImGui::Button("Mode: Click"))     cutOnClick = false;
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.7f, 0.2f, 0.2f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f,0.3f, 0.3f, 1.f));
+            if (ImGui::Button("Mode: Geometric")) cutOnClick = true;
+            ImGui::PopStyleColor(2);
+        }
         ImGui::Text("Cursor circle : r=%.0f px", cursorCircle.r);
         ImGui::Text("Mouse pos     : (%.0f, %.0f)", cursorCircle.x, cursorCircle.y);
         ImGui::Text("Cursor normal : (%.2f, %.2f)", cursorCircle.nx, cursorCircle.ny);
