@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <queue>
 #include <unordered_map>
 #include <vector>
@@ -212,6 +213,54 @@ static int countComponents(const AdjacencyLists& adj) {
     return components;
 }
 
+// ---------------------------------------------------------------------------
+// Incremental scene-graph mutation helpers
+// ---------------------------------------------------------------------------
+
+// Remove a circle from every data structure and recycle its ID.
+static void removeCircle(int id,
+    std::unordered_map<int, Circle2D>& circles,
+    SpatialHash&                       hash,
+    AdjacencyLists&                    adj,
+    IdPool&                            pool)
+{
+    const Circle2D& c = circles.at(id);
+    hash.remove(id, c.x, c.y);
+    // Erase back-references from neighbours
+    for (int nb_id : adj.at(id)) {
+        auto& nbList = adj.at(nb_id);
+        nbList.erase(std::remove(nbList.begin(), nbList.end(), id), nbList.end());
+    }
+    adj.erase(id);
+    circles.erase(id);
+    pool.release(id);
+}
+
+// Insert a new circle (id field ignored on input; assigned here) into every
+// data structure and wire up its adjacency edges.
+static void insertCircle(Circle2D c,
+    std::unordered_map<int, Circle2D>& circles,
+    SpatialHash&                       hash,
+    AdjacencyLists&                    adj,
+    IdPool&                            pool)
+{
+    const int id = pool.allocate();
+    c.id = id;
+    circles[id] = c;
+    hash.insert(id, c.x, c.y);
+    adj[id] = {};
+    // Connect to every overlapping neighbour already in the hash
+    for (int nb_id : hash.queryNeighbourhood(c.x, c.y)) {
+        if (nb_id == id) continue;
+        const Circle2D& nb = circles.at(nb_id);
+        const float dx = c.x - nb.x, dy = c.y - nb.y;
+        if (dx*dx + dy*dy < (c.r + nb.r) * (c.r + nb.r)) {
+            adj[id].push_back(nb_id);
+            adj[nb_id].push_back(id);
+        }
+    }
+}
+
 // =============================================================================
 // Helpers
 // =============================================================================
@@ -322,40 +371,43 @@ int main() {
     ImGui_ImplOpenGL3_Init("#version 130");
 
     // -------------------------------------------------------------------------
-    // Build scene: N circles overlapping on a ring centred in the window.
-    //   - Each circle gets a recycled ID from IdPool.
-    //   - Circles are stored in an unordered_map<id, Circle2D> for O(1)
-    //     insertion/deletion later.
-    //   - Centres are inserted into a SpatialHash (cell size = 2r) for
-    //     efficient overlap neighbourhood queries.
-    //   - An AdjacencyList is built from the spatial hash: two circles are
-    //     adjacent when their centres are closer than r_a + r_b.
+    // Scene state — wrapped in a reset lambda so the HUD button can replay it.
     // -------------------------------------------------------------------------
     IdPool idPool;
     std::unordered_map<int, Circle2D> sceneCircles;
-    sceneCircles.reserve(N_SCENE_CIRCLES);
-
     SpatialHash spatialHash{ 2.f * SCENE_CIRCLE_R };
+    AdjacencyLists adjacency;
 
-    for (int i = 0; i < N_SCENE_CIRCLES; ++i) {
-        const float theta = (glm::two_pi<float>() / N_SCENE_CIRCLES) * static_cast<float>(i);
-        const float nx    = std::cos(theta);
-        const float ny    = std::sin(theta);
-        const int   id    = idPool.allocate();
-        sceneCircles[id]  = { id,
-                              CX + RING_RADIUS * nx,
-                              CY + RING_RADIUS * ny,
-                              SCENE_CIRCLE_R,
-                              nx, ny };
-        spatialHash.insert(id, sceneCircles[id].x, sceneCircles[id].y);
-    }
+    auto resetScene = [&]() {
+        // Wipe existing state
+        sceneCircles.clear();
+        spatialHash.clear();
+        adjacency.clear();
+        idPool = IdPool{};
 
-    AdjacencyLists adjacency = buildAdjacency(sceneCircles, spatialHash);
+        sceneCircles.reserve(N_SCENE_CIRCLES);
+        for (int i = 0; i < N_SCENE_CIRCLES; ++i) {
+            const float theta = (glm::two_pi<float>() / N_SCENE_CIRCLES) * static_cast<float>(i);
+            const float nx    = std::cos(theta);
+            const float ny    = std::sin(theta);
+            const int   id    = idPool.allocate();
+            sceneCircles[id]  = { id,
+                                  CX + RING_RADIUS * nx,
+                                  CY + RING_RADIUS * ny,
+                                  SCENE_CIRCLE_R,
+                                  nx, ny };
+            spatialHash.insert(id, sceneCircles[id].x, sceneCircles[id].y);
+        }
+        adjacency = buildAdjacency(sceneCircles, spatialHash);
+    };
+
+    resetScene();  // initial build
 
     // Cursor circle — position and normal updated from mouse each frame.
-    // Normal points outward from window centre to cursor position.
     // The cursor circle is NOT part of the scene map and has id = -1.
     Circle2D cursorCircle{ -1, CX, CY, SCENE_CIRCLE_R, 1.f, 0.f };
+
+    bool prevLeftDown = false;  // edge-detect for click
 
     // -------------------------------------------------------------------------
     // Main loop
@@ -387,26 +439,73 @@ int main() {
         }
 
         // ---------------------------------------------------------------
-        // Cursor collision detection — all three conditions must hold:
-        // Condition 1 (overlap):        dist < cursor.r + circle.r
-        // Condition 2 (negative-side):  dot(cursor_pos - circle_pos, circle_normal) < 0
-        //                               cursor is on the inward half-space of the
-        //                               scene circle's tangent plane.
-        // Condition 3 (inside):         dist < circle.r
-        //                               cursor centre is strictly inside the scene circle.
+        // Cursor collision detection ("cutting" condition):
+        // Condition 1 (negative-side):  dot(cursor_pos - circle_pos, circle_normal) < 0
+        // Condition 2 (inside):         dist(cursor, circle) < circle.r
+        // Cutting is only executed on a fresh left-click (leading edge),
+        // so the blade must be re-positioned between cuts.
         // ---------------------------------------------------------------
-        std::unordered_map<int, bool> collided;
+        const bool leftDown  = io.MouseDown[0] && !io.WantCaptureMouse;
+        const bool leftClick = leftDown && !prevLeftDown;  // leading-edge detect
+        prevLeftDown = leftDown;
+
+        std::vector<Circle2D> collidedCircles;
         for (const auto& [id, c] : sceneCircles) {
-            const float dx    = cursorCircle.x - c.x;
-            const float dy    = cursorCircle.y - c.y;
-            const float dist2 = dx*dx + dy*dy;
-            const float dist  = std::sqrt(dist2);
-            const float sumR  = cursorCircle.r + c.r;
-            const bool overlap      = dist < sumR;
-            const float dot         = dx * c.nx + dy * c.ny;
-            const bool negativeSide = dot < 0.f;
+            const float dx          = cursorCircle.x - c.x;
+            const float dy          = cursorCircle.y - c.y;
+            const float dist        = std::sqrt(dx*dx + dy*dy);
+            const bool negativeSide = (dx * c.nx + dy * c.ny) < 0.f;
             const bool insideCircle = dist < c.r;
-            collided[id] = overlap && negativeSide && insideCircle;
+            if (negativeSide && insideCircle)
+                collidedCircles.push_back(c);
+        }
+
+        // Only cut on a fresh click
+        const bool doCut = leftClick && !collidedCircles.empty();
+
+        // ---------------------------------------------------------------
+        // Cutting: delete collided circles, then probe an 8-point stencil
+        // on the blade boundary.  A stencil point is kept when it is inside
+        // at least one collided circle (min SDF <= 0).  A new scene circle
+        // is inserted at each kept point with normal pointing toward the
+        // blade centre and radius equal to the blade radius.
+        // ---------------------------------------------------------------
+        if (doCut) {
+            // 1. Delete collided circles
+            for (const Circle2D& c : collidedCircles)
+                removeCircle(c.id, sceneCircles, spatialHash, adjacency, idPool);
+
+            // 2. Evaluate 8-point stencil on blade boundary
+            constexpr int   N_STENCIL = 8;
+            const float     bladeX    = cursorCircle.x;
+            const float     bladeY    = cursorCircle.y;
+            const float     bladeR    = cursorCircle.r;
+
+            for (int k = 0; k < N_STENCIL; ++k) {
+                const float angle = (glm::two_pi<float>() / N_STENCIL) * static_cast<float>(k);
+                const float px = bladeX + bladeR * std::cos(angle);
+                const float py = bladeY + bladeR * std::sin(angle);
+
+                // Keep stencil point if it is on the negative side of at least
+                // one collided circle's normal plane:
+                //   dot(p - circle_pos, circle_normal) <= 0
+                bool keepPoint = false;
+                for (const Circle2D& c : collidedCircles) {
+                    const float ddx = px - c.x, ddy = py - c.y;
+                    if (ddx * c.nx + ddy * c.ny <= 0.f) { keepPoint = true; break; }
+                }
+
+                // Insert only where stencil point is on the negative side
+                if (keepPoint) {
+                    const float dnx = bladeX - px;
+                    const float dny = bladeY - py;
+                    const float len = std::sqrt(dnx*dnx + dny*dny);
+                    const float nx  = (len > 0.001f) ? dnx / len : 1.f;
+                    const float ny  = (len > 0.001f) ? dny / len : 0.f;
+                    insertCircle({ -1, px, py, bladeR, nx, ny },
+                                 sceneCircles, spatialHash, adjacency, idPool);
+                }
+            }
         }
 
         // -- Drawing — use the BACKGROUND draw list so ImGui windows (HUD)
@@ -441,15 +540,9 @@ int main() {
 
         // Scene circles: fill/outline first, then overlaid vectors
         for (const auto& [id, c] : sceneCircles) {
-            if (collided.at(id)) {
-                drawCircle(dl, c.x, c.y, c.r,
-                           COL_COLLIDED_FILL, COL_COLLIDED_OUTLINE, COL_RING_CENTER,
-                           2.f, 3.f);
-            } else {
-                drawCircle(dl, c.x, c.y, c.r,
-                           COL_RING_FILL, COL_RING_OUTLINE, COL_RING_CENTER,
-                           1.5f, 3.f);
-            }
+            drawCircle(dl, c.x, c.y, c.r,
+                       COL_RING_FILL, COL_RING_OUTLINE, COL_RING_CENTER,
+                       1.5f, 3.f);
         }
         for (const auto& [id, c] : sceneCircles) {
             drawNormalAndTangent(dl, c, COL_NORMAL, COL_TANGENT);
@@ -473,10 +566,14 @@ int main() {
         ImGui::Separator();
         ImGui::Text("%.1f FPS", io.Framerate);
         ImGui::Separator();
-        ImGui::Text("Scene circles : %d  r=%.0f px  ring r=%.0f px",
-                    N_SCENE_CIRCLES, SCENE_CIRCLE_R, RING_RADIUS);
-        ImGui::Text("Adjacency lists (components) : %d",
+        ImGui::Text("Scene circles : %d  r=%.0f px",
+                    static_cast<int>(sceneCircles.size()), SCENE_CIRCLE_R);
+        ImGui::Text("Components : %d",
                     countComponents(adjacency));
+        const bool geomHit = !collidedCircles.empty();
+        ImGui::Text("Geometric hit : %s", geomHit ? "YES" : "no");
+        ImGui::Separator();
+        if (ImGui::Button("Reset scene")) resetScene();
         ImGui::Text("Cursor circle : r=%.0f px", cursorCircle.r);
         ImGui::Text("Mouse pos     : (%.0f, %.0f)", cursorCircle.x, cursorCircle.y);
         ImGui::Text("Cursor normal : (%.2f, %.2f)", cursorCircle.nx, cursorCircle.ny);
